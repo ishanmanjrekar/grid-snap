@@ -5,7 +5,7 @@
 - [Art Direction & UI System](./art-direction.md) - `Color Shift 16-Bit Arcade` visual theme, color tokens, 3D tile bevels, colorblind shapes, pixel typography, animation, and audio specs.
 - [Economy, Boosters & Progression](./economy-and-progression.md) - Heart escrow system, flat 200-coin clear reward, speed-based star ratings, `HINT` & `EXTRA TIME` boosters, and frictionless Ko-fi store.
 - [UI/UX & Screen Flows](./ui-ux-and-flows.md) - Complete screen inventory, modal state flows, drag-only input rules, `ui-refs/` reference overrides, and `<BoundingBox>` container query rules.
-- [Level Design & Level Editor](./level-design.md) - Reverse solved-to-unsolved authoring, multi-block same-color rules, standalone Level Editor (`npm run dev:editor`), IDA\* par solver, and last-10 campaign loop.
+- [Level Design & Level Editor](./level-design.md) - Reverse solved-to-unsolved authoring, multi-block same-color rules, standalone Level Editor (`npm run dev:editor`), IDA\* par solver, campaign loop, and Campaign Timeline (`campaignSegments`).
 - [Implementation Plan & Progress Harness](./progress.md) - Live 9-phase build checklist, session status tracker, and verification gates.
 
 ---
@@ -23,16 +23,17 @@
                 ▼                                         ▼
 ┌───────────────────────────────────────────┐ ┌───────────────────────────┐
 │            Zustand Game Store             │ │  AudioManager & Solver    │
-│   (src/store/gameStore.ts + persist v1)   │ │  • WebAudio SFX + Music   │
+│   (src/store/gameStore.ts + persist v2)   │ │  • WebAudio SFX + Music   │
 ├───────────────────────────────────────────┤ │  • IDA* Solver Worker     │
-│  • Persisted (`grid-snap-save` v1):       │ │    (src/engine/solver.ts) │
+│  • Persisted (`grid-snap-save` v2):       │ │    (src/engine/solver.ts) │
 │    coins, lives, lastLifeRegenAt,         │ └───────────────────────────┘
 │    unlockedLevel, levelStars,             │
 │    levelBestTime, levelLeastMoves,        │
-│    hasSeenTutorial, settings              │
+│    campaignSegments, hasSeenTutorial,     │
+│    settings                               │
 │  • Ephemeral Session & Live Config Slice: │
-│    levels, economy (synced from GitHub    │
-│    main w/ bundled fallback),             │
+│    levels, campaignLoop, economy (synced  │
+│    from GitHub main w/ bundled fallback), │
 │    isGameStarted, activeScreen,           │
 │    activeModal, selectedLevelId,          │
 │    activeLevelId, grid, frames,           │
@@ -109,6 +110,16 @@ For any level with `cols` ($3 \le \text{cols} \le 4$) and `rows` ($3 \le \text{r
    - Dimensions: `rows × cols`.
    - `grid[r][c]` holds either a `BlockColor` (`'ruby'`, `'emerald'`, etc.) or `'neutral'`.
    - **Mutates on every committed drag gesture**: Dragging row `r` or column `c` by `distance` slots cyclically rotates that row or column in `grid`.
+
+### 2.3 Campaign Timeline Segments (`CampaignSegment`)
+To support live remote drops of newly authored levels without rewriting historical played slots (`1..unlockedLevel`), `src/engine/types.ts` defines a discriminated union persisted per player:
+```typescript
+export type CampaignSegment =
+  | { kind: 'authored'; startSlot: number; ids: number[] }
+  | { kind: 'loop'; startSlot: number; endSlot?: number; loopIds: number[] };
+```
+- `authored`: Contiguous slots `startSlot .. startSlot + ids.length - 1` map 1:1 to the listed authored `LevelConfig` IDs **unflipped**.
+- `loop`: Slots from `startSlot` up to `endSlot` (or `∞` when `endSlot` is `undefined`) cycle deterministically through `loopIds` with 3-way reflections.
 
 ---
 
@@ -238,7 +249,7 @@ export type ModalType =
   | 'settings';
 
 export interface GameState {
-  // Persisted Player Progression & Economy (`grid-snap-save`, version: 1)
+  // Persisted Player Progression & Economy (`grid-snap-save`, version: 2)
   coins: number;
   lives: number;
   lastLifeRegenAt: number; // Epoch ms timestamp
@@ -246,6 +257,7 @@ export interface GameState {
   levelStars: Record<number, 1 | 2 | 3>;
   levelBestTime: Record<number, number>;   // Fastest integer clear time in seconds per level ID
   levelLeastMoves: Record<number, number>; // Lowest winning shiftsCount per level ID
+  campaignSegments: CampaignSegment[];     // Per-player Campaign Timeline (frozen history + live authored drops + open loop)
   hasSeenTutorial: boolean;
   settings: {
     musicEnabled: boolean;
@@ -253,7 +265,10 @@ export interface GameState {
     colorblindMode: boolean;
   };
 
-  // Ephemeral Navigation & Active Level Session (Never persisted to localStorage)
+  // Ephemeral Navigation, Live Configs & Active Level Session (Never persisted to localStorage)
+  levels: LevelConfig[];
+  campaignLoop: number[];
+  economy: EconomyConfig;
   isGameStarted: boolean;
   activeScreen: ScreenView;
   activeModal: ModalType;
@@ -286,11 +301,12 @@ export interface GameState {
 export interface GameActions {
   // Navigation & Lifecycle
   startGame: () => void; // Dismisses SplashScreen and unlocks WebAudio
+  syncRemoteConfigs: () => Promise<void>; // Fetches live levels/economy & reconciles campaignSegments
   navigateTo: (screen: ScreenView) => void;
   openModal: (modal: ModalType) => void;
   closeModal: () => void;
   selectLevel: (levelId: number) => void;      // Selects any playable level 1..unlockedLevel on Main Menu
-  startLevel: (levelId?: number) => boolean; // Deducts 1 life into escrow & loads levelId ?? selectedLevelId ?? unlockedLevel
+  startLevel: (levelId?: number) => boolean;   // Deducts 1 life into escrow & resolves level via campaignSegments
   dismissTutorial: () => void;
 
   // Board & Timer Actions
@@ -311,7 +327,7 @@ export interface GameActions {
   toggleMusic: () => void;
   toggleSfx: () => void;
   toggleColorblindMode: () => void;
-  resetAllProgress: () => void;
+  resetAllProgress: () => void;        // Resets progression & rebuilds clean campaignSegments (1..N + loop N+1)
 
   // Debug Actions (No-op when VITE_DISABLE_DEBUG === 'true')
   toggleDebugPanel: () => void;
@@ -324,12 +340,18 @@ export interface GameActions {
 }
 ```
 
-### 4.3 Persistence Configuration (`grid-snap-save`, `version: 1`)
+### 4.3 Persistence Configuration (`grid-snap-save`, `version: 2`) & Segment-Aware Resolution
 - Configured via Zustand's `persist` middleware with:
   - `name: 'grid-snap-save'`
-  - `version: 1`
-  - `partialize`: Persists **only** `{ coins, lives, lastLifeRegenAt, unlockedLevel, levelStars, levelBestTime, levelLeastMoves, hasSeenTutorial, settings }`.
-  - `migrate` & `merge`: Backward-compatible hydration defaulting `levelBestTime` / `levelLeastMoves` to `{}` and initializing ephemeral `selectedLevelId` to the persisted `unlockedLevel` on boot.
+  - `version: 2`
+  - `partialize`: Persists **only** `{ coins, lives, lastLifeRegenAt, unlockedLevel, levelStars, levelBestTime, levelLeastMoves, campaignSegments, hasSeenTutorial, settings }`.
+  - **`v1 -> v2` Migration (`migrate`)**: Preserves all existing persisted fields (`coins`, `lives`, `unlockedLevel`, `levelStars`, `levelBestTime`, `levelLeastMoves`, `hasSeenTutorial`, `settings`), defaults `levelBestTime` / `levelLeastMoves` to `{}`, and whenever `version < 2` or `campaignSegments` is missing/empty initializes `campaignSegments: createInitialCampaignSegments(bundledLevels, bundledCampaignLoop)`.
+  - **Hydration Reconciliation (`merge`)**: Initializes ephemeral `selectedLevelId` to the persisted `unlockedLevel` and runs `reconcileCampaignSegments(baseSegments, unlockedLevel, currentState.levels, currentState.campaignLoop)` so hydrated saves automatically reconcile against bundled or newly shipped levels on boot.
+  - **Remote Sync Reconciliation (`syncRemoteConfigs()`)**: After `fetchLiveGameConfigs(...)` returns `{ levels, campaignLoop, economy }`, computes `nextSegments = reconcileCampaignSegments(get().campaignSegments, get().unlockedLevel, levels, campaignLoop)` and commits `{ levels, campaignLoop, economy, campaignSegments: nextSegments, lastRewardCoins: economy.levelClearReward }`.
+  - **Segment-Aware Launching & Menu Previews**:
+    - `startLevel()` passes `refreshed.campaignSegments` as the 4th argument to `getLevelConfig(targetId, refreshed.levels, refreshed.campaignLoop, refreshed.campaignSegments)`.
+    - `MainMenuView.tsx` selects `campaignSegments` from `useGameStore` and passes it to all `getLevelConfig(...)` calls when rendering level path previews and `HARD` / `SUPER HARD` difficulty badges so menu cards match the exact levels played.
+  - **Reset (`resetAllProgress()`)**: Rebuilds `campaignSegments: createInitialCampaignSegments(state.levels, state.campaignLoop)` so a wiped profile starts on a clean `1..N` authored + `N + 1` loop timeline.
 - Because `startLevel` immediately persists `lives: state.lives - 1` while `escrowActive` remains in ephemeral memory, force-closing or refreshing the browser mid-level naturally forfeits the escrowed heart.
 
 ---
@@ -458,7 +480,7 @@ Both the star rating evaluation and the HUD star positions (`left: %`) read dire
 }
 ```
 
-### 6.2 `src/config/levels.json` Schema, Last-10 Campaign Loop & Runtime Color Mapping
+### 6.2 `src/config/levels.json` Schema, Campaign Timeline (`campaignSegments`) & Runtime Color Mapping
 Levels store **Abstract Color Slot Indices (`0 .. colorCount - 1`)** rather than hardcoded color names:
 
 ```typescript
@@ -481,39 +503,43 @@ export interface LevelConfig {
 }
 ```
 
-#### Level Lookup with Custom Loop & Deterministic 3-Way Flip (`getLevelConfig(levelId)`)
-Until procedural generation is enabled:
+#### Dynamic Fallback Loop (`parseLevelsPayload` & `resolveEffectiveCampaignLoop`)
+- In `src/utils/remoteData.ts`, `parseLevelsPayload` checks whether `campaignLoop` is present and non-empty. Whenever `campaignLoop` is omitted or empty, it derives the fallback dynamically from `levels`: `levels.length > 5 ? levels.slice(5).map((l) => l.id) : levels.map((l) => l.id)` (skipping intro stages 1–5 when more than 5 levels exist, with no hardcoded `[6..15]` range).
+- In `src/engine/grid.ts`, `resolveEffectiveCampaignLoop(levels, campaignLoop?)` resolves a concrete `number[]` loop list:
+  - Non-empty `number[]`: returns a shallow copy `[...campaignLoop]`.
+  - Positive `number`: returns the last `Math.min(campaignLoop, levels.length)` level IDs.
+  - Otherwise: returns `levels.length > 5 ? levels.slice(5).map((l) => l.id) : levels.map((l) => l.id)`.
+
+#### Campaign Timeline Helpers (`src/engine/grid.ts`)
+- **`createInitialCampaignSegments(levels, campaignLoop?)`**:
+  - Returns `[]` if `levels.length === 0`, otherwise returns:
+    ```typescript
+    [
+      { kind: 'authored', startSlot: 1, ids: levels.map((l) => l.id) },
+      { kind: 'loop', startSlot: levels.length + 1, loopIds: resolveEffectiveCampaignLoop(levels, campaignLoop) },
+    ]
+    ```
+- **`reconcileCampaignSegments(segments, unlockedLevel, levels, campaignLoop?)`**:
+  - Pure, immutable function (deep-clones input segments; never mutates caller state).
+  - Initializes via `createInitialCampaignSegments` if `segments` is undefined/empty, and ensures the trailing segment is an open loop (`kind === 'loop' && endSlot === undefined`).
+  - Computes `seenAuthoredIds` across all `authored` segments and `newIds = levels.map((l) => l.id).filter((id) => !seenAuthoredIds.has(id))`. Let `U = Math.max(1, Math.floor(unlockedLevel))` and `K = newIds.length`:
+    - **No new authored levels (`K === 0`)**: If `U < tailLoop.startSlot`, refreshes `tailLoop.loopIds` to the effective loop; otherwise returns the cloned timeline untouched (idempotent).
+    - **Pre-Loop / Mid-Drop (`K > 0` and `U < tailLoop.startSlot`)**: Extends the authored segment immediately before `tailLoop` with `newIds` (or inserts `{ kind: 'authored', startSlot: tailLoop.startSlot, ids: [...newIds] }` before `tailLoop` if the preceding segment isn't `authored`), shifts `tailLoop.startSlot += K`, and updates `tailLoop.loopIds`.
+    - **Already Inside the Loop (`K > 0` and `U >= tailLoop.startSlot`)**: Freezes the open loop at `tailLoop.endSlot = U` (preserving all earlier slots `1..U` and their replay records), appends `{ kind: 'authored', startSlot: U + 1, ids: [...newIds] }` (unflipped), and appends a new open `{ kind: 'loop', startSlot: U + K + 1, loopIds: effectiveLoopIds }` segment.
+
+#### Segment-Aware Level Lookup & Deterministic 3-Way Flip (`getLevelConfig`)
 ```typescript
 export function getLevelConfig(
   levelId: number,
   levels: LevelConfig[],
-  campaignLoop: number[] | number = 10
-): LevelConfig {
-  const N = levels.length;
-  if (N === 0) throw new Error('levels.json is empty');
-  const safeId = Math.max(1, Math.floor(levelId));
-  if (safeId <= N) {
-    return levels[safeId - 1];
-  }
-
-  let targetLevel: LevelConfig;
-  if (Array.isArray(campaignLoop) && campaignLoop.length > 0) {
-    const offset = (safeId - N - 1) % campaignLoop.length;
-    const targetId = campaignLoop[offset];
-    targetLevel = levels.find((l) => l.id === targetId) ?? levels[((targetId - 1) % N + N) % N];
-  } else {
-    const loopSize = typeof campaignLoop === 'number' && campaignLoop > 0 ? campaignLoop : 10;
-    const windowSize = Math.min(loopSize, N);
-    const startIndex = N - windowSize;
-    const offset = (safeId - N - 1) % windowSize;
-    targetLevel = levels[startIndex + offset];
-  }
-
-  const flipMode = getDeterministicFlipMode(safeId);
-  return flipLevelConfig(targetLevel, flipMode);
-}
+  campaignLoop: number[] | number = 10,
+  segments?: CampaignSegment[]
+): LevelConfig
 ```
-
+- When `segments` is provided and non-empty, `getLevelConfig` locates the segment covering `safeId = Math.max(1, Math.floor(levelId))`:
+  - **`authored` segment** (`safeId >= seg.startSlot && safeId < seg.startSlot + seg.ids.length`): Resolves `targetId = seg.ids[safeId - seg.startSlot]` and returns the matching `LevelConfig` **unflipped**.
+  - **`loop` segment** (`safeId >= seg.startSlot && (seg.endSlot === undefined || safeId <= seg.endSlot)`): Computes `offset = (safeId - seg.startSlot) % loopIds.length`, resolves `targetId = loopIds[offset]`, and returns `flipLevelConfig(targetLevel, getDeterministicFlipMode(safeId))`.
+- When `segments` is omitted, empty, or does not cover `safeId`, `getLevelConfig` preserves exact stateless backward compatibility (`1..N` unflipped; `safeId > N` cycling `campaignLoop` or the trailing `loopSize` window with `getDeterministicFlipMode(safeId)`).
 - **Deterministic Reflection**: `getDeterministicFlipMode(safeId)` applies a fast 32-bit integer hash modulo 3:
   - `0`: `flipGridHorizontal` (left-to-right mirror)
   - `1`: `flipGridVertical` (up-to-down mirror)

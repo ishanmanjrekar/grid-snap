@@ -196,6 +196,10 @@ export interface LevelsConfigFile {
   levels: LevelConfig[];
 }
 
+export type CampaignSegment =
+  | { kind: 'authored'; startSlot: number; ids: number[] }
+  | { kind: 'loop'; startSlot: number; endSlot?: number; loopIds: number[] };
+
 export interface StorePackConfig {
   id: string;
   type: 'lives' | 'coins';

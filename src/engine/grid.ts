@@ -1,6 +1,7 @@
 import {
   ALL_BLOCK_COLORS,
   type BlockColor,
+  type CampaignSegment,
   type CellBlock,
   type ColorSlotIndex,
   type FlipOrientation,
@@ -321,20 +322,203 @@ export function getDeterministicFlipMode(levelId: number): FlipOrientation {
 }
 
 /**
+ * Resolves the effective repeating loop sequence of level IDs from explicit `campaignLoop`
+ * configuration (array or trailing window size) or dynamic fallback from `levels`.
+ */
+export function resolveEffectiveCampaignLoop(
+  levels: LevelConfig[],
+  campaignLoop?: number[] | number
+): number[] {
+  if (Array.isArray(campaignLoop) && campaignLoop.length > 0) {
+    return [...campaignLoop];
+  }
+  if (typeof campaignLoop === 'number' && campaignLoop > 0) {
+    const windowSize = Math.min(Math.floor(campaignLoop), levels.length);
+    if (windowSize > 0) {
+      return levels.slice(levels.length - windowSize).map((l) => l.id);
+    }
+  }
+  if (levels.length > 5) {
+    return levels.slice(5).map((l) => l.id);
+  }
+  return levels.map((l) => l.id);
+}
+
+function cloneCampaignSegments(segments: CampaignSegment[]): CampaignSegment[] {
+  return segments.map((seg) =>
+    seg.kind === 'authored'
+      ? { kind: 'authored', startSlot: seg.startSlot, ids: [...seg.ids] }
+      : {
+          kind: 'loop',
+          startSlot: seg.startSlot,
+          ...(seg.endSlot !== undefined ? { endSlot: seg.endSlot } : {}),
+          loopIds: [...seg.loopIds],
+        }
+  );
+}
+
+function resolveLevelById(targetId: number, levels: LevelConfig[]): LevelConfig {
+  const found = levels.find((l) => l.id === targetId);
+  if (found) {
+    return found;
+  }
+  const N = levels.length;
+  const fallbackIdx = (((targetId - 1) % N) + N) % N;
+  return levels[fallbackIdx];
+}
+
+/**
+ * Builds the initial CampaignSegment timeline for a fresh player:
+ * authored levels 1..N followed by an open-ended repeating loop starting at N+1.
+ */
+export function createInitialCampaignSegments(
+  levels: LevelConfig[],
+  campaignLoop?: number[]
+): CampaignSegment[] {
+  if (levels.length === 0) {
+    return [];
+  }
+  return [
+    { kind: 'authored', startSlot: 1, ids: levels.map((l) => l.id) },
+    {
+      kind: 'loop',
+      startSlot: levels.length + 1,
+      loopIds: resolveEffectiveCampaignLoop(levels, campaignLoop),
+    },
+  ];
+}
+
+/**
+ * Purely reconciles a player's persisted CampaignSegment timeline against an updated
+ * `levels` catalog and `campaignLoop`, splicing newly authored levels after the player's
+ * current `unlockedLevel` if they have already entered the tail loop, or seamlessly
+ * extending the authored sequence if they have not yet reached the tail loop.
+ */
+export function reconcileCampaignSegments(
+  segments: CampaignSegment[] | undefined,
+  unlockedLevel: number,
+  levels: LevelConfig[],
+  campaignLoop?: number[]
+): CampaignSegment[] {
+  if (levels.length === 0) {
+    return segments ? cloneCampaignSegments(segments) : [];
+  }
+  if (!segments || segments.length === 0) {
+    return createInitialCampaignSegments(levels, campaignLoop);
+  }
+
+  const next = cloneCampaignSegments(segments);
+  const effectiveLoopIds = resolveEffectiveCampaignLoop(levels, campaignLoop);
+
+  const last = next[next.length - 1];
+  if (last.kind !== 'loop' || last.endSlot !== undefined) {
+    const nextStartSlot =
+      last.kind === 'authored'
+        ? last.startSlot + last.ids.length
+        : (last.endSlot as number) + 1;
+    next.push({
+      kind: 'loop',
+      startSlot: nextStartSlot,
+      loopIds: [...effectiveLoopIds],
+    });
+  }
+
+  const tailLoop = next[next.length - 1] as Extract<CampaignSegment, { kind: 'loop' }>;
+
+  const seenAuthoredIds = new Set<number>();
+  for (const seg of next) {
+    if (seg.kind === 'authored') {
+      for (const id of seg.ids) {
+        seenAuthoredIds.add(id);
+      }
+    }
+  }
+
+  const newIds = levels
+    .map((l) => l.id)
+    .filter((id) => !seenAuthoredIds.has(id));
+  const safeUnlocked = Math.max(1, Math.floor(unlockedLevel));
+
+  if (newIds.length === 0) {
+    if (safeUnlocked < tailLoop.startSlot) {
+      tailLoop.loopIds = [...effectiveLoopIds];
+    }
+    return next;
+  }
+
+  if (safeUnlocked < tailLoop.startSlot) {
+    const prev = next.length >= 2 ? next[next.length - 2] : undefined;
+    if (prev && prev.kind === 'authored') {
+      prev.ids.push(...newIds);
+    } else {
+      next.splice(next.length - 1, 0, {
+        kind: 'authored',
+        startSlot: tailLoop.startSlot,
+        ids: [...newIds],
+      });
+    }
+    tailLoop.startSlot += newIds.length;
+    tailLoop.loopIds = [...effectiveLoopIds];
+    return next;
+  }
+
+  tailLoop.endSlot = safeUnlocked;
+  next.push({
+    kind: 'authored',
+    startSlot: safeUnlocked + 1,
+    ids: [...newIds],
+  });
+  next.push({
+    kind: 'loop',
+    startSlot: safeUnlocked + newIds.length + 1,
+    loopIds: [...effectiveLoopIds],
+  });
+  return next;
+}
+
+/**
  * Looks up the LevelConfig for 1-indexed `levelId`.
- * Once `levelId > levels.length`, repeats levels according to `campaignLoop`
- * (an explicit array of level IDs or numeric window size) and deterministically flips the board.
+ * When `segments` is provided, resolves against the player's CampaignSegment timeline so
+ * newly dropped authored levels play unflipped at their spliced slots while historical slots
+ * stay frozen. Otherwise falls back to stateless lookup with `campaignLoop` and deterministic flips.
  */
 export function getLevelConfig(
   levelId: number,
   levels: LevelConfig[],
-  campaignLoop: number[] | number = 10
+  campaignLoop: number[] | number = 10,
+  segments?: CampaignSegment[]
 ): LevelConfig {
   const N = levels.length;
   if (N === 0) {
     throw new Error('levels.json is empty');
   }
   const safeId = Math.max(1, Math.floor(levelId));
+
+  if (segments && segments.length > 0) {
+    for (const seg of segments) {
+      if (seg.kind === 'authored') {
+        if (safeId >= seg.startSlot && safeId < seg.startSlot + seg.ids.length) {
+          const targetId = seg.ids[safeId - seg.startSlot];
+          return resolveLevelById(targetId, levels);
+        }
+      } else if (seg.kind === 'loop') {
+        if (
+          safeId >= seg.startSlot &&
+          (seg.endSlot === undefined || safeId <= seg.endSlot)
+        ) {
+          const effectiveIds =
+            seg.loopIds.length > 0
+              ? seg.loopIds
+              : resolveEffectiveCampaignLoop(levels, campaignLoop);
+          const offset = (safeId - seg.startSlot) % effectiveIds.length;
+          const targetId = effectiveIds[offset];
+          const targetLevel = resolveLevelById(targetId, levels);
+          return flipLevelConfig(targetLevel, getDeterministicFlipMode(safeId));
+        }
+      }
+    }
+  }
+
   if (safeId <= N) {
     return levels[safeId - 1];
   }
@@ -344,13 +528,7 @@ export function getLevelConfig(
   if (Array.isArray(campaignLoop) && campaignLoop.length > 0) {
     const offset = (safeId - N - 1) % campaignLoop.length;
     const targetId = campaignLoop[offset];
-    const found = levels.find((l) => l.id === targetId);
-    if (found) {
-      targetLevel = found;
-    } else {
-      const fallbackIdx = ((targetId - 1) % N + N) % N;
-      targetLevel = levels[fallbackIdx];
-    }
+    targetLevel = resolveLevelById(targetId, levels);
   } else {
     const loopSize =
       typeof campaignLoop === 'number' && campaignLoop > 0 ? campaignLoop : 10;

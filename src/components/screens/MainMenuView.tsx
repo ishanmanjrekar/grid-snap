@@ -43,6 +43,7 @@ export const MainMenuView: React.FC = () => {
   const levelStars = useGameStore((s) => s.levelStars);
   const levels = useGameStore((s) => s.levels);
   const campaignLoop = useGameStore((s) => s.campaignLoop);
+  const campaignSegments = useGameStore((s) => s.campaignSegments);
 
   const navigateTo = useGameStore((s) => s.navigateTo);
   const openModal = useGameStore((s) => s.openModal);
@@ -91,9 +92,9 @@ export const MainMenuView: React.FC = () => {
   const lvl2 = unlockedLevel + 2;
   const lvl3 = unlockedLevel + 3;
 
-  const cfg0 = getLevelConfig(lvl0, levels, campaignLoop);
-  const cfg1 = getLevelConfig(lvl1, levels, campaignLoop);
-  const cfg2 = getLevelConfig(lvl2, levels, campaignLoop);
+  const cfg0 = getLevelConfig(lvl0, levels, campaignLoop, campaignSegments);
+  const cfg1 = getLevelConfig(lvl1, levels, campaignLoop, campaignSegments);
+  const cfg2 = getLevelConfig(lvl2, levels, campaignLoop, campaignSegments);
 
   const playableLevelIds = Array.from(
     { length: unlockedLevel },

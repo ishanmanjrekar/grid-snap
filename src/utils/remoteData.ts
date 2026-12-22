@@ -53,18 +53,24 @@ export function isValidLevelsConfig(
 export function parseLevelsPayload(
   data: LevelConfig[] | LevelsConfigFile
 ): { levels: LevelConfig[]; campaignLoop: number[] } {
+  const levels = Array.isArray(data) ? data : data.levels;
+  const fallbackLoop =
+    levels.length > 5
+      ? levels.slice(5).map((l) => l.id)
+      : levels.map((l) => l.id);
+
   if (Array.isArray(data)) {
     return {
-      levels: data,
-      campaignLoop: [6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+      levels,
+      campaignLoop: fallbackLoop,
     };
   }
   return {
-    levels: data.levels,
+    levels,
     campaignLoop:
       data.campaignLoop && data.campaignLoop.length > 0
         ? data.campaignLoop
-        : [6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        : fallbackLoop,
   };
 }
 

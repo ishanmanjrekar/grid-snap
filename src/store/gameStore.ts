@@ -7,13 +7,16 @@ import economyConfig from '../config/economy.json';
 import levelsData from '../config/levels.json';
 import {
   applyShiftAction,
+  createInitialCampaignSegments,
   getLevelConfig,
   getSnapProgress,
   hydrateLevelColors,
+  reconcileCampaignSegments,
 } from '../engine/grid';
 import { solveIDAStar } from '../engine/solver';
 import type {
   BlockColor,
+  CampaignSegment,
   CellBlock,
   EconomyConfig,
   LevelConfig,
@@ -39,7 +42,7 @@ export type TutorialStep =
   | 'completed';
 
 export interface GameState {
-  // Persisted Player Progression & Economy (`grid-snap-save`, version: 1)
+  // Persisted Player Progression & Economy (`grid-snap-save`, version: 2)
   coins: number;
   lives: number;
   lastLifeRegenAt: number;
@@ -48,6 +51,7 @@ export interface GameState {
   levelBestTime: Record<number, number>;
   levelLeastMoves: Record<number, number>;
   hasSeenTutorial: boolean;
+  campaignSegments: CampaignSegment[];
   settings: {
     musicEnabled: boolean;
     sfxEnabled: boolean;
@@ -167,6 +171,10 @@ const initialPersistedSlice = {
   levelBestTime: {} as Record<number, number>,
   levelLeastMoves: {} as Record<number, number>,
   hasSeenTutorial: false,
+  campaignSegments: createInitialCampaignSegments(
+    bundledLevels,
+    bundledCampaignLoop
+  ),
   settings: {
     musicEnabled: true,
     sfxEnabled: true,
@@ -222,10 +230,18 @@ export const useGameStore = create<GameStore>()(
           levelsData as unknown as LevelConfig[] | LevelsConfigFile,
           bundledEconomy
         );
+        const state = get();
+        const nextSegments = reconcileCampaignSegments(
+          state.campaignSegments,
+          state.unlockedLevel,
+          levels,
+          campaignLoop
+        );
         set({
           levels,
           campaignLoop,
           economy,
+          campaignSegments: nextSegments,
           lastRewardCoins: economy.levelClearReward,
         });
       },
@@ -308,7 +324,8 @@ export const useGameStore = create<GameStore>()(
         const levelCfg = getLevelConfig(
           targetId,
           refreshed.levels,
-          refreshed.campaignLoop
+          refreshed.campaignLoop,
+          refreshed.campaignSegments
         );
         const hydrated = hydrateLevelColors(levelCfg);
         const initialSolve = solveIDAStar(hydrated.grid, hydrated.frames, 120, 6);
@@ -792,6 +809,10 @@ export const useGameStore = create<GameStore>()(
           coins: state.economy.startingCoins,
           lives: state.economy.startingLives,
           lastLifeRegenAt: Date.now(),
+          campaignSegments: createInitialCampaignSegments(
+            state.levels,
+            state.campaignLoop
+          ),
           selectedLevelId: 1,
           activeScreen: 'menu',
           activeModal: 'none',
@@ -907,7 +928,7 @@ export const useGameStore = create<GameStore>()(
     }),
     {
       name: 'grid-snap-save',
-      version: 1,
+      version: 2,
       partialize: (state) => ({
         coins: state.coins,
         lives: state.lives,
@@ -917,14 +938,22 @@ export const useGameStore = create<GameStore>()(
         levelBestTime: state.levelBestTime,
         levelLeastMoves: state.levelLeastMoves,
         hasSeenTutorial: state.hasSeenTutorial,
+        campaignSegments: state.campaignSegments,
         settings: state.settings,
       }),
-      migrate: (persistedState) => {
+      migrate: (persistedState, version) => {
         const ps = (persistedState ?? {}) as Partial<GameState>;
+        const shouldInitSegments =
+          version < 2 ||
+          !Array.isArray(ps.campaignSegments) ||
+          ps.campaignSegments.length === 0;
         return {
           ...ps,
           levelBestTime: ps.levelBestTime ?? {},
           levelLeastMoves: ps.levelLeastMoves ?? {},
+          campaignSegments: shouldInitSegments
+            ? createInitialCampaignSegments(bundledLevels, bundledCampaignLoop)
+            : ps.campaignSegments,
         } as GameStore;
       },
       merge: (persistedState, currentState) => {
@@ -933,11 +962,22 @@ export const useGameStore = create<GameStore>()(
           typeof ps.unlockedLevel === 'number' && ps.unlockedLevel >= 1
             ? ps.unlockedLevel
             : currentState.unlockedLevel;
+        const baseSegments =
+          Array.isArray(ps.campaignSegments) && ps.campaignSegments.length > 0
+            ? ps.campaignSegments
+            : createInitialCampaignSegments(bundledLevels, bundledCampaignLoop);
+        const reconciledSegments = reconcileCampaignSegments(
+          baseSegments,
+          unlocked,
+          currentState.levels,
+          currentState.campaignLoop
+        );
         return {
           ...currentState,
           ...ps,
           levelBestTime: ps.levelBestTime ?? {},
           levelLeastMoves: ps.levelLeastMoves ?? {},
+          campaignSegments: reconciledSegments,
           selectedLevelId: unlocked,
         };
       },

@@ -3,6 +3,7 @@ import path from 'path';
 import { describe, expect, it } from 'vitest';
 import {
   applyShiftAction,
+  createInitialCampaignSegments,
   flipGridBoth,
   flipGridHorizontal,
   flipGridVertical,
@@ -13,6 +14,8 @@ import {
   hydrateLevelColors,
   invertShiftAction,
   normalizeEditorColors,
+  reconcileCampaignSegments,
+  resolveEffectiveCampaignLoop,
   shiftCol,
   shiftRow,
 } from '../grid';
@@ -23,6 +26,7 @@ import {
 } from '../solver';
 import type {
   BlockColor,
+  CampaignSegment,
   CellBlock,
   EconomyConfig,
   LevelConfig,
@@ -344,5 +348,357 @@ describe('Grid Snap Toroidal Engine', () => {
 
     // Must pass level config validation
     expect(isValidLevelsConfig(reindexed)).toBe(true);
+  });
+});
+
+function makeMockLevels(count: number): LevelConfig[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    id: idx + 1,
+    cols: 3,
+    rows: 3,
+    difficulty: 'normal',
+    timeLimitSeconds: 30,
+    colorCount: 1,
+    frames: [
+      [0, null, null],
+      [null, null, null],
+      [null, null, null],
+    ],
+    initialGrid: [
+      [null, 0, null],
+      [null, null, null],
+      [null, null, null],
+    ],
+  }));
+}
+
+describe('Campaign Timeline (CampaignSegment) Engine', () => {
+  it('resolves effective campaignLoop dynamically across explicit arrays, numbers, and fallbacks', () => {
+    const levels15 = makeMockLevels(15);
+    const levels30 = makeMockLevels(30);
+    const levels4 = makeMockLevels(4);
+
+    // Explicit array (cloned, not mutated)
+    const explicit = [10, 12, 14];
+    const resolvedExplicit = resolveEffectiveCampaignLoop(levels15, explicit);
+    expect(resolvedExplicit).toEqual([10, 12, 14]);
+    expect(resolvedExplicit).not.toBe(explicit);
+
+    // Numeric trailing window
+    expect(resolveEffectiveCampaignLoop(levels15, 5)).toEqual([11, 12, 13, 14, 15]);
+    expect(resolveEffectiveCampaignLoop(levels4, 10)).toEqual([1, 2, 3, 4]);
+
+    // Default fallback (> 5 drops tutorial 1..5; <= 5 keeps all)
+    expect(resolveEffectiveCampaignLoop(levels15)).toEqual([
+      6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ]);
+    expect(resolveEffectiveCampaignLoop(levels30)).toEqual(
+      Array.from({ length: 25 }, (_, i) => i + 6)
+    );
+    expect(resolveEffectiveCampaignLoop(levels4)).toEqual([1, 2, 3, 4]);
+    expect(resolveEffectiveCampaignLoop([])).toEqual([]);
+  });
+
+  it('derives dynamic fallback campaignLoop in parseLevelsPayload when missing or empty', () => {
+    const levels30 = makeMockLevels(30);
+    const levels4 = makeMockLevels(4);
+
+    expect(parseLevelsPayload(levels30).campaignLoop).toEqual(
+      Array.from({ length: 25 }, (_, i) => i + 6)
+    );
+    expect(parseLevelsPayload({ levels: levels30 }).campaignLoop).toEqual(
+      Array.from({ length: 25 }, (_, i) => i + 6)
+    );
+    expect(
+      parseLevelsPayload({ levels: levels30, campaignLoop: [] }).campaignLoop
+    ).toEqual(Array.from({ length: 25 }, (_, i) => i + 6));
+    expect(parseLevelsPayload({ levels: levels4 }).campaignLoop).toEqual([1, 2, 3, 4]);
+    expect(
+      parseLevelsPayload({ levels: levels30, campaignLoop: [8, 9] }).campaignLoop
+    ).toEqual([8, 9]);
+  });
+
+  it('creates initial campaign segments correctly and handles empty levels', () => {
+    expect(createInitialCampaignSegments([])).toEqual([]);
+
+    const levels15 = makeMockLevels(15);
+    const segs = createInitialCampaignSegments(levels15);
+    expect(segs).toEqual([
+      {
+        kind: 'authored',
+        startSlot: 1,
+        ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+      },
+      {
+        kind: 'loop',
+        startSlot: 16,
+        loopIds: [6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+      },
+    ]);
+
+    const customSegs = createInitialCampaignSegments(levels15, [10, 12, 14]);
+    expect(customSegs[1]).toEqual({
+      kind: 'loop',
+      startSlot: 16,
+      loopIds: [10, 12, 14],
+    });
+  });
+
+  it('seamlessly extends authored segment for pre-loop players at U=10 and U=15', () => {
+    const levels15 = makeMockLevels(15);
+    const levels30 = makeMockLevels(30);
+    const loop15 = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const loop30 = Array.from({ length: 25 }, (_, i) => i + 6);
+    const initial = createInitialCampaignSegments(levels15, loop15);
+
+    for (const U of [10, 15]) {
+      const updated = reconcileCampaignSegments(initial, U, levels30, loop30);
+      expect(updated).toEqual([
+        {
+          kind: 'authored',
+          startSlot: 1,
+          ids: Array.from({ length: 30 }, (_, i) => i + 1),
+        },
+        {
+          kind: 'loop',
+          startSlot: 31,
+          loopIds: loop30,
+        },
+      ]);
+
+      // All 1..30 play unflipped in order
+      for (let slot = 1; slot <= 30; slot++) {
+        const cfg = getLevelConfig(slot, levels30, loop30, updated);
+        expect(cfg.id).toBe(slot);
+        expect(cfg.frames).toEqual(levels30[slot - 1].frames);
+        expect(cfg.initialGrid).toEqual(levels30[slot - 1].initialGrid);
+      }
+
+      // Slot 31 starts the flipped loop at loop30[0] (level 6)
+      const slot31 = getLevelConfig(31, levels30, loop30, updated);
+      const expected31 = flipLevelConfig(levels30[5], getDeterministicFlipMode(31));
+      expect(slot31.id).toBe(6);
+      expect(slot31.frames).toEqual(expected31.frames);
+      expect(slot31.frames).not.toEqual(levels30[5].frames);
+    }
+  });
+
+  it('splices newly authored levels at U+1..U+K unflipped and freezes 1..U for in-loop players at U=16, 32, 71, 250', () => {
+    const levels15 = makeMockLevels(15);
+    const levels30 = makeMockLevels(30);
+    const loop15 = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const loop30 = Array.from({ length: 25 }, (_, i) => i + 6);
+    const initial = createInitialCampaignSegments(levels15, loop15);
+
+    for (const U of [16, 32, 71, 250]) {
+      // Snapshot every slot 1..U before the content drop
+      const beforeSnapshots = Array.from({ length: U }, (_, i) =>
+        getLevelConfig(i + 1, levels15, loop15, initial)
+      );
+
+      const updated = reconcileCampaignSegments(initial, U, levels30, loop30);
+      expect(updated).toEqual([
+        {
+          kind: 'authored',
+          startSlot: 1,
+          ids: Array.from({ length: 15 }, (_, i) => i + 1),
+        },
+        {
+          kind: 'loop',
+          startSlot: 16,
+          endSlot: U,
+          loopIds: loop15,
+        },
+        {
+          kind: 'authored',
+          startSlot: U + 1,
+          ids: Array.from({ length: 15 }, (_, i) => i + 16),
+        },
+        {
+          kind: 'loop',
+          startSlot: U + 16,
+          loopIds: loop30,
+        },
+      ]);
+
+      // Replay stability: every frozen slot 1..U matches pre-drop snapshot identically
+      for (let slot = 1; slot <= U; slot++) {
+        const afterCfg = getLevelConfig(slot, levels30, loop30, updated);
+        expect(afterCfg).toEqual(beforeSnapshots[slot - 1]);
+      }
+
+      // New authored drop: slots U+1..U+15 play levels 16..30 UNFLIPPED
+      for (let k = 0; k < 15; k++) {
+        const slot = U + 1 + k;
+        const expectedLevelId = 16 + k;
+        const cfg = getLevelConfig(slot, levels30, loop30, updated);
+        expect(cfg.id).toBe(expectedLevelId);
+        expect(cfg.frames).toEqual(levels30[expectedLevelId - 1].frames);
+        expect(cfg.initialGrid).toEqual(levels30[expectedLevelId - 1].initialGrid);
+      }
+
+      // Resumed loop: slots U+16..U+18 play loop30[0..2] deterministically FLIPPED
+      for (let offset = 0; offset < 3; offset++) {
+        const slot = U + 16 + offset;
+        const targetId = loop30[offset];
+        const cfg = getLevelConfig(slot, levels30, loop30, updated);
+        const expectedFlipped = flipLevelConfig(
+          levels30[targetId - 1],
+          getDeterministicFlipMode(slot)
+        );
+        expect(cfg.id).toBe(targetId);
+        expect(cfg.frames).toEqual(expectedFlipped.frames);
+        expect(cfg.frames).not.toEqual(levels30[targetId - 1].frames);
+      }
+    }
+  });
+
+  it('handles multiple sequential drops (+15 at U=32, then +10 at U=60) with full replay stability', () => {
+    const levels15 = makeMockLevels(15);
+    const levels30 = makeMockLevels(30);
+    const levels40 = makeMockLevels(40);
+    const loop15 = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const loop30 = Array.from({ length: 25 }, (_, i) => i + 6);
+    const loop40 = Array.from({ length: 35 }, (_, i) => i + 6);
+
+    const segs0 = createInitialCampaignSegments(levels15, loop15);
+    const segs1 = reconcileCampaignSegments(segs0, 32, levels30, loop30);
+
+    // Snapshot slots 1..60 before Drop 2
+    const beforeDrop2 = Array.from({ length: 60 }, (_, i) =>
+      getLevelConfig(i + 1, levels30, loop30, segs1)
+    );
+
+    // Player reaches U=60 (in loop2 starting at 48), Drop 2 adds +10 levels (31..40)
+    const segs2 = reconcileCampaignSegments(segs1, 60, levels40, loop40);
+    expect(segs2).toEqual([
+      { kind: 'authored', startSlot: 1, ids: Array.from({ length: 15 }, (_, i) => i + 1) },
+      { kind: 'loop', startSlot: 16, endSlot: 32, loopIds: loop15 },
+      { kind: 'authored', startSlot: 33, ids: Array.from({ length: 15 }, (_, i) => i + 16) },
+      { kind: 'loop', startSlot: 48, endSlot: 60, loopIds: loop30 },
+      { kind: 'authored', startSlot: 61, ids: Array.from({ length: 10 }, (_, i) => i + 31) },
+      { kind: 'loop', startSlot: 71, loopIds: loop40 },
+    ]);
+
+    // All historical slots 1..60 remain 100% frozen
+    for (let slot = 1; slot <= 60; slot++) {
+      expect(getLevelConfig(slot, levels40, loop40, segs2)).toEqual(beforeDrop2[slot - 1]);
+    }
+
+    // Drop 2 levels 31..40 play unflipped at slots 61..70
+    for (let k = 0; k < 10; k++) {
+      const cfg = getLevelConfig(61 + k, levels40, loop40, segs2);
+      expect(cfg.id).toBe(31 + k);
+      expect(cfg.frames).toEqual(levels40[30 + k].frames);
+    }
+
+    // Slot 71 resumes loop40 flipped
+    const slot71 = getLevelConfig(71, levels40, loop40, segs2);
+    expect(slot71.id).toBe(loop40[0]);
+    expect(slot71.frames).toEqual(
+      flipLevelConfig(levels40[loop40[0] - 1], getDeterministicFlipMode(71)).frames
+    );
+  });
+
+  it('extends spliced authored segment seamlessly when Drop 2 arrives mid-drop at U=38', () => {
+    const levels15 = makeMockLevels(15);
+    const levels30 = makeMockLevels(30);
+    const levels40 = makeMockLevels(40);
+    const loop15 = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const loop30 = Array.from({ length: 25 }, (_, i) => i + 6);
+    const loop40 = Array.from({ length: 35 }, (_, i) => i + 6);
+
+    const segs0 = createInitialCampaignSegments(levels15, loop15);
+    const segs1 = reconcileCampaignSegments(segs0, 32, levels30, loop30);
+    // Tail loop starts at 48; player is at U=38 (mid-way through 33..47)
+    const beforeDrop2 = Array.from({ length: 47 }, (_, i) =>
+      getLevelConfig(i + 1, levels30, loop30, segs1)
+    );
+
+    const segs2 = reconcileCampaignSegments(segs1, 38, levels40, loop40);
+    expect(segs2).toEqual([
+      { kind: 'authored', startSlot: 1, ids: Array.from({ length: 15 }, (_, i) => i + 1) },
+      { kind: 'loop', startSlot: 16, endSlot: 32, loopIds: loop15 },
+      { kind: 'authored', startSlot: 33, ids: Array.from({ length: 25 }, (_, i) => i + 16) },
+      { kind: 'loop', startSlot: 58, loopIds: loop40 },
+    ]);
+
+    // Slots 1..47 remain untouched
+    for (let slot = 1; slot <= 47; slot++) {
+      expect(getLevelConfig(slot, levels40, loop40, segs2)).toEqual(beforeDrop2[slot - 1]);
+    }
+
+    // Slots 48..57 play levels 31..40 unflipped
+    for (let k = 0; k < 10; k++) {
+      const cfg = getLevelConfig(48 + k, levels40, loop40, segs2);
+      expect(cfg.id).toBe(31 + k);
+      expect(cfg.frames).toEqual(levels40[30 + k].frames);
+    }
+
+    // Slot 58 enters loop40 flipped
+    const slot58 = getLevelConfig(58, levels40, loop40, segs2);
+    expect(slot58.id).toBe(loop40[0]);
+    expect(slot58.frames).toEqual(
+      flipLevelConfig(levels40[loop40[0] - 1], getDeterministicFlipMode(58)).frames
+    );
+  });
+
+  it('is pure/immutable, idempotent, repairs missing open tail loop, and keeps stateless backward compatibility', () => {
+    const levels15 = makeMockLevels(15);
+    const levels20 = makeMockLevels(20);
+    const loop15 = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const loop20 = Array.from({ length: 15 }, (_, i) => i + 6);
+
+    // Pure & immutable: original segments and nested arrays are never mutated
+    const original: CampaignSegment[] = createInitialCampaignSegments(levels15, loop15);
+    const originalCopy = JSON.parse(JSON.stringify(original));
+
+    const updated = reconcileCampaignSegments(original, 22, levels20, loop20);
+    expect(original).toEqual(originalCopy);
+    expect(updated).not.toBe(original);
+
+    // Idempotent when called again with same levels
+    const reRun = reconcileCampaignSegments(updated, 25, levels20, loop20);
+    expect(reRun).toEqual(updated);
+
+    // Undefined / empty segments initializes cleanly
+    expect(reconcileCampaignSegments(undefined, 1, levels15, loop15)).toEqual(original);
+    expect(reconcileCampaignSegments([], 1, levels15, loop15)).toEqual(original);
+
+    // Empty levels returns cloned segments or []
+    expect(reconcileCampaignSegments(undefined, 1, [])).toEqual([]);
+    const clonedEmpty = reconcileCampaignSegments(original, 1, []);
+    expect(clonedEmpty).toEqual(original);
+    expect(clonedEmpty).not.toBe(original);
+
+    // Repairs timeline missing an open tail loop
+    const closedOnly: CampaignSegment[] = [
+      { kind: 'authored', startSlot: 1, ids: Array.from({ length: 15 }, (_, i) => i + 1) },
+      { kind: 'loop', startSlot: 16, endSlot: 20, loopIds: loop15 },
+    ];
+    const repaired = reconcileCampaignSegments(closedOnly, 18, levels20, loop20);
+    expect(repaired).toEqual([
+      { kind: 'authored', startSlot: 1, ids: Array.from({ length: 15 }, (_, i) => i + 1) },
+      { kind: 'loop', startSlot: 16, endSlot: 20, loopIds: loop15 },
+      { kind: 'authored', startSlot: 21, ids: [16, 17, 18, 19, 20] },
+      { kind: 'loop', startSlot: 26, loopIds: loop20 },
+    ]);
+
+    // Updates tailLoop.loopIds when no new levels exist and player is still pre-loop,
+    // but leaves tailLoop.loopIds frozen if player already entered tailLoop
+    const newLoop15 = [15, 14, 13, 12, 11];
+    const preLoopUpdated = reconcileCampaignSegments(original, 10, levels15, newLoop15);
+    expect(preLoopUpdated[1]).toEqual({ kind: 'loop', startSlot: 16, loopIds: newLoop15 });
+    const inLoopUnchanged = reconcileCampaignSegments(original, 18, levels15, newLoop15);
+    expect(inLoopUnchanged[1]).toEqual({ kind: 'loop', startSlot: 16, loopIds: loop15 });
+
+    // Backward compatibility: omitting segments or passing [] matches stateless lookup
+    for (const slot of [1, 10, 15, 16, 25, 42]) {
+      const stateless = getLevelConfig(slot, levels15, loop15);
+      const emptySegs = getLevelConfig(slot, levels15, loop15, []);
+      const initialSegs = getLevelConfig(slot, levels15, loop15, original);
+      expect(emptySegs).toEqual(stateless);
+      expect(initialSegs).toEqual(stateless);
+    }
   });
 });

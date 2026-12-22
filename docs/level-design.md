@@ -60,6 +60,8 @@ Matching the clean workflow from `loop-game`, the Level Editor is a standalone i
   - `DELETE /api/level/:id`: Deletes **Level No. `X`** and re-indexes remaining levels sequentially (`1 .. N`).
 - **Live Remote Level & Economy Sync (`src/utils/remoteData.ts`)**:
   - In production builds (Web, Itch.io, and Android APK), `SplashScreen.tsx` invokes `syncRemoteConfigs()` on boot to fetch the latest `levels.json` and `economy.json` from `https://raw.githubusercontent.com/ishanmanjrekar/grid-snap/main/src/config/` (`cache: 'no-cache'`, `3000ms` `AbortController` timeout, runtime schema validation via `isValidLevelsConfig` and `isValidEconomyConfig`).
+  - `parseLevelsPayload` dynamically derives a fallback `campaignLoop` from the loaded `levels` (`levels.length > 5 ? levels.slice(5).map(l => l.id) : levels.map(l => l.id)`) whenever `campaignLoop` is omitted or empty, avoiding hardcoded stage ranges.
+  - After fetching updated configs, `syncRemoteConfigs()` reconciles the player's persisted `campaignSegments` timeline (`reconcileCampaignSegments`) so newly published authored levels appear cleanly without disrupting historical slots.
   - If the device is offline, slow, or the fetch fails validation, the game transparently uses the bundled `src/config/levels.json` and `src/config/economy.json` fallbacks with zero downtime.
   - During local development (`npm run dev`, where `import.meta.env.DEV === true`), remote fetching is skipped by default (unless `VITE_FORCE_REMOTE_CONFIG=true`) so levels saved in the Level Editor (`npm run dev:editor`) can be tested locally before pushing to GitHub.
 
@@ -155,11 +157,11 @@ Because two non-consecutive shifts on parallel lines commute (for example, `Row 
 
 ---
 
-## 5. End-of-Campaign Loop & Deterministic 3-Way Reflections
+## 5. End-of-Campaign Loop, Campaign Timeline & Deterministic 3-Way Reflections
 
 ### 5.1 Editable JSON Campaign Loop (`campaignLoop`) & 3-Way Flip System (`L > N`)
 Until procedural level generation is enabled, hand-crafted campaign levels are authored manually in the Level Editor and saved to `src/config/levels.json` (`1 .. N`):
-- **Authored Progression (`1 <= L <= N`)**: Stage `L` plays `levels[L - 1]` in its original authored orientation (e.g. Intro Levels 1 to 5 teach core mechanics).
+- **Authored Progression (`1 <= L <= N`)**: Stage `L` plays `levels[L - 1]` in its original unflipped authored orientation (e.g., Intro Levels 1 to 5 teach core mechanics).
 - **Customizable Looping Sequence (`L > N`)**:
   - `src/config/levels.json` exposes a top-level `campaignLoop: number[]` array configured by the designer:
     ```json
@@ -168,19 +170,53 @@ Until procedural level generation is enabled, hand-crafted campaign levels are a
       "levels": [ ... ]
     }
     ```
-  - **Intro Levels Skipped**: Introductory levels 1–5 are skipped; the loop defaults to repeating stages `6` through `15`.
+  - **Intro Levels Skipped & Dynamic Fallback**: Introductory levels 1–5 are skipped by default. Whenever `campaignLoop` is omitted or empty in `levels.json` (or a remote payload), `parseLevelsPayload` (`src/utils/remoteData.ts`) and `resolveEffectiveCampaignLoop` (`src/engine/grid.ts`) derive the fallback loop dynamically from `levels` (`levels.length > 5 ? levels.slice(5).map(l => l.id) : levels.map(l => l.id)`).
   - **Full Designer Control**: Designers can customize the exact sequence and repeat order at any time directly in the JSON file (e.g., `[10, 12, 14, 6, 7, 10, 15, 12, 14, 19, 25, 30]`).
-  - **Infinite Cyclic Offset**: When $L > N$, the stage picks `campaignLoop[(L - N - 1) % campaignLoop.length]`.
+  - **Infinite Cyclic Offset**: Within a loop segment starting at `startSlot`, stage `L` picks `loopIds[(L - startSlot) % loopIds.length]` (equivalent to `campaignLoop[(L - N - 1) % campaignLoop.length]` in the stateless default timeline).
 - **Deterministic 3-Way Reflection (`hash(L) % 3`)**:
-  - To prevent repeated levels from looking identical, every repeated level $L$ is deterministically transformed using one of 3 reflection orientations:
+  - To prevent repeated levels from looking identical, every looped level `L` is deterministically transformed using one of 3 reflection orientations:
     1. **Horizontal Flip (`0`)**: Left-to-right mirror reflection (`(r, c) => (r, cols - 1 - c)`).
     2. **Vertical Flip (`1`)**: Up-to-down mirror reflection (`(r, c) => (rows - 1 - r, c)`).
     3. **Both / 180° Rotation (`2`)**: Combined point reflection / 180° rotation (`(r, c) => (rows - 1 - r, cols - 1 - c)`).
   - **100% Solvability & Par Invariance**: Reflections on a toroidal grid are graph automorphisms—every valid sequence of row/column shifts maps 1:1 to an equivalent mirrored sequence. The IDA\* solver confirms all 3 orientations preserve the exact original `parMoves`.
-  - **Seed Determinism & Replay Stability**: Derived via an integer hash of $L$, ensuring Level 16 always maintains the exact same orientation across retries and restarts.
+  - **Seed Determinism & Replay Stability**: Derived via an integer hash of `L`, ensuring any given slot (e.g., Level 16) always maintains the exact same orientation across retries, restarts, and replays.
   - **Continuous HUD Counter**: The player's `unlockedLevel` and in-game HUD counter (`LVL. L`) continue incrementing sequentially (`16`, `17`, `18`...) forever.
 
-### 5.2 Future Procedural Level Generation Hook (Post-Campaign — Rules TBD)
+### 5.2 Campaign Timeline (`campaignSegments`) & Live Content Drops
+When `K` new hand-crafted levels are published to `src/config/levels.json` (via a remote sync or app update), existing players may already be anywhere along their campaign—still inside the authored campaign, mid-way through an earlier drop, or deep inside the infinite flipped loop at an arbitrary `unlockedLevel = U` (e.g., `16`, `32`, `71`, or `250`).
+
+To guarantee that **every player gets to play newly authored levels unflipped** while **never rewriting already-played slots `1..U`** (preserving replay stability, `levelStars`, `levelBestTime`, and `levelLeastMoves`), each save persists a personal **Campaign Timeline (`campaignSegments: CampaignSegment[]`)** in `grid-snap-save` (`version: 2`):
+
+```typescript
+export type CampaignSegment =
+  | { kind: 'authored'; startSlot: number; ids: number[] }
+  | { kind: 'loop'; startSlot: number; endSlot?: number; loopIds: number[] };
+```
+
+- **Initial Timeline (`createInitialCampaignSegments`)**:
+  - Starts with `[{ kind: 'authored', startSlot: 1, ids: [1..N] }, { kind: 'loop', startSlot: N + 1, loopIds: effectiveLoopIds }]`.
+  - Legacy `v1` saves (without `campaignSegments`) are migrated on boot (`v1 -> v2`) to this initial bundled timeline and immediately reconciled during `merge` and `syncRemoteConfigs()`.
+- **Reconciliation Rules When `K` New Authored Levels Arrive (`reconcileCampaignSegments`)**:
+  - The engine collects all `ids` already present in existing `authored` segments and computes `newIds` (newly published authored level IDs not yet seen by this player).
+  - **Case A — Pre-Loop / Mid-Drop (`U < tailLoop.startSlot`)**:
+    - The player has not yet entered the trailing open loop segment (for example, `U = 10`, `U = 15`, or mid-way through a prior spliced drop).
+    - The engine seamlessly **extends** the authored segment immediately preceding `tailLoop` with `newIds` (or inserts a new `authored` segment at `tailLoop.startSlot` if the preceding segment is not `authored`), shifts `tailLoop.startSlot` forward by `+K`, and refreshes `tailLoop.loopIds` to the latest effective loop.
+  - **Case B — Already Inside the Endgame Loop (`U >= tailLoop.startSlot`)**:
+    - The player has already reached or passed the start of the open loop (for example, `U = 16`, `U = 32`, `U = 71`, or `U = 250`).
+    - The engine performs a 3-step splice without mutating any earlier slots:
+      1. **Freeze History (`1..U`)**: Sets `tailLoop.endSlot = U` on the active loop segment. Every slot in `1..U` stays permanently bound to the exact level and deterministic flip orientation the player originally saw (replays of `16..U` remain identical and records remain valid).
+      2. **Splice New Authored Levels Unflipped (`U + 1 .. U + K`)**: Appends `{ kind: 'authored', startSlot: U + 1, ids: newIds }`. As the player advances past `U`, they play all `K` new authored stages in their original unflipped orientation and earn full first-clear coins and stars.
+      3. **Resume Flipped Loop (`U + K + 1 .. ∞`)**: Appends a fresh open `{ kind: 'loop', startSlot: U + K + 1, loopIds: effectiveLoopIds }` segment so infinite deterministically flipped play resumes right after the drop.
+  - **Idempotency & Multiple Sequential Drops**:
+    - Re-syncing when `newIds.length === 0` is idempotent (updating `tailLoop.loopIds` only when `U < tailLoop.startSlot`).
+    - Subsequent content drops stack cleanly onto the end of the timeline, supporting any number of historical frozen loop/authored segments.
+  - **Example (`15` initial levels `#1..#15`, then `K = 15` new levels `#16..#30` are pushed)**:
+    - *Player at `U = 10` (`10 < 16`)*: Authored segment extends to slots `1..30` (`#1..#30` unflipped); open loop shifts to `31+`.
+    - *Player at `U = 32` (`32 >= 16`)*: Slots `1..15` stay authored `#1..#15`; slots `16..32` freeze as the original flipped loop; slots `33..47` deliver new unflipped `#16..#30`; slots `48+` resume the flipped loop.
+    - *Player at `U = 71` (`71 >= 16`)*: Slots `1..15` stay authored `#1..#15`; slots `16..71` freeze as the original flipped loop; slots `72..86` deliver new unflipped `#16..#30`; slots `87+` resume the flipped loop.
+  - **Full Progress Reset (`resetAllProgress`)**: Resets `campaignSegments` back to a clean `1..N` authored + `N + 1` open loop timeline using the currently loaded `levels` and `campaignLoop`.
+
+### 5.3 Future Procedural Level Generation Hook (Post-Campaign — Rules TBD)
 > [!NOTE]
 > **Deferred Until Hand-Crafted Campaign Is Built & Playtested**
-> Once the hand-crafted campaign levels in `src/config/levels.json` are authored and playtested, `getLevelConfig(L)` can switch from the Last-10 Loop to `generateProceduralLevel(L)` using the same `LevelConfig` format, `autoUnsolve(frames, X, seed)` engine, and IDA\* solver.
+> Once the hand-crafted campaign levels in `src/config/levels.json` are authored and playtested, `getLevelConfig(L)` can switch its trailing open loop segment to `generateProceduralLevel(L)` using the same `LevelConfig` format, `autoUnsolve(frames, X, seed)` engine, and IDA\* solver.

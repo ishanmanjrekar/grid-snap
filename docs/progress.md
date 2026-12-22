@@ -6,7 +6,7 @@
 - [Art Direction & UI System](./art-direction.md) - `Color Shift 16-Bit Arcade` visual theme, color tokens, 3D tile bevels, colorblind shapes, pixel typography, animation, and audio specs.
 - [Economy, Boosters & Progression](./economy-and-progression.md) - Heart escrow system, flat 200-coin clear reward, speed-based star ratings, `HINT` & `EXTRA TIME` boosters, and frictionless Ko-fi store.
 - [UI/UX & Screen Flows](./ui-ux-and-flows.md) - Complete screen inventory, boot splash screen, modal state flows, drag-only input rules, and `<BoundingBox>` container query rules.
-- [Level Design & Level Editor](./level-design.md) - Reverse solved-to-unsolved authoring, multi-block same-color rules, standalone Level Editor (`npm run dev:editor`), IDA\* par solver, and last-10 campaign loop.
+- [Level Design & Level Editor](./level-design.md) - Reverse solved-to-unsolved authoring, multi-block same-color rules, standalone Level Editor (`npm run dev:editor`), IDA\* par solver, campaign loop, and Campaign Timeline (`campaignSegments`).
 
 ---
 
@@ -15,7 +15,7 @@
 | Field | Current Value |
 | :--- | :--- |
 | **Current Batch / Phase** | **All Phases 1–9.3 Complete (`[x]` Web, Itch.io & Android APK Fully Verified)** |
-| **Last Verified Milestone** | **Itch.io Package Built & Verified (`dump/grid-snap-161126-2338-itch.zip`, `8.60 MB`, debug sentinel absent) on `feat/replayable-levels` (22/22 tests passing)** |
+| **Last Verified Milestone** | **Campaign Timeline (`campaignSegments`) & Persist v2 Verified (34/34 tests passing: `engine.test.ts` 20, `ftue.test.ts` 10, `campaignSegments.test.ts` 4 via Node v22 native TS execution; offline environment without `node_modules`—run `npm test` & `npm run build` in an installed environment to confirm full `tsc -b && vite build`)** |
 | **Next Immediate Action** | Ready for local playtesting (`npm run dev`), level authoring (`npm run dev:editor`), Itch.io deployment (`npm run build:itch`), or Android APK export (`npm run build:apk`). |
 
 > **Agent Harness Rule (Mandatory End-of-Task Doc Sync)**:
@@ -306,3 +306,12 @@
   - Added Vitest tests in `src/engine/__tests__/ftue.test.ts` covering Level 1 FTUE replay, first-clear vs. replay coin rewards (`+200` vs `0`), star preservation/upgrades, and `BEST!` record evaluation (22/22 tests passing) plus clean production build (`npm run build`).
   - Built and verified Itch.io distribution archive (`dump/grid-snap-161126-2338-itch.zip`, `8.60 MB`, `__GRID_SNAP_DEBUG_PANEL__` verified absent in `dist/assets/*.js`) and cleaned older `*-itch.zip` packages from `dump/`.
   - Updated `README.md` with level replayability, `BEST!` time/moves records, and complete 8-shape colorblind accessibility list before merging `feat/replayable-levels` into `main`.
+- [x] **Campaign Timeline (`campaignSegments`), Dynamic Loop Fallback & Persist v2 Migration (`src/engine/types.ts`, `src/engine/grid.ts`, `src/utils/remoteData.ts`, `src/store/gameStore.ts`, `src/components/screens/MainMenuView.tsx`, `src/engine/__tests__/engine.test.ts`, `src/engine/__tests__/campaignSegments.test.ts`, `docs/level-design.md`, `docs/architecture.md`, `docs/progress.md`)**:
+  - Defined `CampaignSegment` (`{ kind: 'authored', startSlot, ids }` | `{ kind: 'loop', startSlot, endSlot?, loopIds }`) in `src/engine/types.ts`.
+  - Implemented pure/immutable campaign timeline helpers in `src/engine/grid.ts`: `resolveEffectiveCampaignLoop`, `createInitialCampaignSegments`, `reconcileCampaignSegments`, and segment-aware `getLevelConfig(levelId, levels, campaignLoop, segments?)` (preserving exact stateless backward compatibility when `segments` is omitted).
+  - Handled live content drops of `K` newly authored levels for any player at any `unlockedLevel = U`:
+    - When `U < tailLoop.startSlot`: seamlessly extends the preceding authored segment and shifts `tailLoop.startSlot` forward by `K` while updating `tailLoop.loopIds`.
+    - When `U >= tailLoop.startSlot`: freezes the active open loop at `endSlot = U` (preserving historical slots `1..U` and their replay records), splices the `K` new authored levels unflipped at `U + 1 .. U + K`, and resumes the deterministically flipped loop at `U + K + 1`.
+  - Updated `parseLevelsPayload` in `src/utils/remoteData.ts` to derive the fallback `campaignLoop` dynamically from `levels` (`levels.length > 5 ? levels.slice(5).map(l => l.id) : levels.map(l => l.id)`) whenever omitted or empty.
+  - Bumped Zustand `grid-snap-save` persistence in `src/store/gameStore.ts` from `version: 1` to `version: 2`, adding `campaignSegments` to state and `partialize`, implementing `v1 -> v2` migration, reconciling `campaignSegments` inside `merge` and `syncRemoteConfigs()`, passing `campaignSegments` to `getLevelConfig` in `startLevel()` and `MainMenuView.tsx` level path previews, and resetting cleanly in `resetAllProgress()`.
+  - Added unit and store-integration test coverage across `src/engine/__tests__/engine.test.ts` and `src/engine/__tests__/campaignSegments.test.ts`: verified **34/34 tests passing** (`engine.test.ts`: 20, `ftue.test.ts`: 10, `campaignSegments.test.ts`: 4) via Node v22 native TS execution. *(Build/toolchain note: `node_modules` is absent in this offline environment, so `vitest`/`tsc`/`vite` are unavailable locally; run `npm test` and `npm run build` in an installed environment to confirm full `tsc -b && vite build`.)*
